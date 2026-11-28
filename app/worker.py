@@ -3,7 +3,7 @@ from sqlalchemy import select
 from app.core.db import AsyncSessionLocal
 from app.core.redis import get_redis_settings
 from app.models import Lead, Message, Tenant
-from app.modules.ai_engine.service import generate_receptionist_reply
+from app.modules.ai_engine.service import generate_receptionist_reply, send_telegram_alert
 
 
 async def process_incoming_message(ctx, tenant_id_str: str, lead_id_str: str, message_id_str: str) -> dict:
@@ -38,32 +38,41 @@ async def process_incoming_message(ctx, tenant_id_str: str, lead_id_str: str, me
             if row.sender_type in ("prospect", "ai")
         ]
 
-        reply_text, tool_calls = await generate_receptionist_reply(
+        reply_text, intent, lead_data = await generate_receptionist_reply(
             business_name=tenant.name,
             persona_prompt=tenant.ai_persona_prompt,
             conversation_history=history,
         )
 
-        escalated_reason: str | None = None
-        max_urgency = lead.urgency_score
-        for call in tool_calls:
-            if call.get("name") == "escalate_to_human":
-                res = call.get("result", {})
-                escalated_reason = res.get("reason")
-                max_urgency = max(max_urgency, int(res.get("urgency_score", 3)))
-
-        if escalated_reason is not None:
+        escalated = False
+        if intent == "urgent_handoff":
             lead.status = "needs_human"
-            lead.urgency_score = max_urgency
+            escalated = True
             db.add(
                 Message(
                     tenant_id=tenant.id,
                     lead_id=lead.id,
                     sender_type="system",
                     channel=lead.source_channel,
-                    content=f"Escalated to human ({max_urgency}/5): {escalated_reason}",
+                    content="Escalated to human due to urgency.",
                 )
             )
+            await send_telegram_alert(f"Urgent escalation for {tenant.name}: Lead {lead.id}")
+        
+        elif intent == "lead" and lead_data:
+            lead.prospect_name = lead_data.get("name") or lead.prospect_name
+            contact = lead_data.get("contact")
+            if contact:
+                if "@" in contact:
+                    lead.prospect_email = contact
+                else:
+                    lead.prospect_phone = contact
+            
+            # Using metadata_ to store interest
+            if "interest" in lead_data:
+                lead.metadata_["interest"] = lead_data["interest"]
+            
+            await send_telegram_alert(f"New lead captured for {tenant.name}: {lead.prospect_name}")
 
         ai_msg = Message(
             tenant_id=tenant.id,
@@ -71,7 +80,6 @@ async def process_incoming_message(ctx, tenant_id_str: str, lead_id_str: str, me
             sender_type="ai",
             channel=lead.source_channel,
             content=reply_text,
-            tool_calls=tool_calls or None,
         )
         db.add(ai_msg)
         await db.commit()
@@ -80,7 +88,8 @@ async def process_incoming_message(ctx, tenant_id_str: str, lead_id_str: str, me
             "status": "processed",
             "lead_id": str(lead.id),
             "lead_status": lead.status,
-            "escalated": escalated_reason is not None,
+            "escalated": escalated,
+            "intent": intent,
         }
 
 

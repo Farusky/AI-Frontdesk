@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     REDIS_URL: str
     GEMINI_API_KEY: str
     GEMINI_MODEL: str = "gemini-3.8-flash"
+    TELEGRAM_BOT_TOKEN: str | None = None
+    TELEGRAM_CHAT_ID: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
