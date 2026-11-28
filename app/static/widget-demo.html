@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Front Desk Tester</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; background: #f5f7fa; }
+    .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    input, button { padding: 8px 10px; font-size: 14px; border-radius: 6px; border: 1px solid #bbb; }
+    input { flex: 1; min-width: 140px; }
+    button { cursor: pointer; background: #1d4ed8; color: #fff; border: none; }
+    button.secondary { background: #475569; }
+    button.warn { background: #b45309; }
+    #log { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    #statusBar { font-size: 12px; color: #475569; margin-top: 8px; min-height: 16px; }
+    .msg { padding: 10px; border-radius: 6px; font-size: 14px; }
+    .prospect { background: #e0f2fe; align-self: flex-start; }
+    .ai { background: #dcfce7; align-self: flex-end; }
+    .agent { background: #fef9c3; align-self: flex-end; }
+    .system { background: #f1f5f9; color: #475569; font-size: 12px; text-align: center; }
+    .meta { font-size: 11px; color: #555; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <h2>AI Front Desk — Live Test Console</h2>
+
+  <div class="card">
+    <div class="row">
+      <input id="tenantSlug" value="demo-clinic" placeholder="Tenant slug" />
+      <input id="prospectName" value="Amina" placeholder="Visitor name" />
+      <input id="leadId" value="384cda08-3450-486e-8f4e-8c36b257d4b9" placeholder="Lead ID (optional for new chat)" />
+    </div>
+    <div class="row">
+      <input id="agentName" value="Zainab" placeholder="Agent name" />
+      <button class="secondary" onclick="loadMessages()">Refresh Messages</button>
+      <button onclick="claimLead()">Claim Lead</button>
+      <button class="warn" onclick="releaseLead()">Release Lead</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="log">Click "Refresh Messages" to load the chat history.</div>
+    <div id="statusBar"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input id="msgInput" placeholder="Type a message..." onkeydown="if(event.key==='Enter') sendVisitorMessage()" />
+      <button onclick="sendVisitorMessage()">Send as Visitor</button>
+      <button class="secondary" onclick="sendAgentMessage()">Send as Agent</button>
+    </div>
+  </div>
+
+  <script>
+    const apiBase = "/api/v1";
+    let pollTimer = null;
+
+    function getTenant() {
+      return document.getElementById("tenantSlug").value.trim();
+    }
+
+    function getLeadId() {
+      return document.getElementById("leadId").value.trim();
+    }
+
+    function setStatus(text) {
+      document.getElementById("statusBar").textContent = text;
+    }
+
+    async function fetchMessagesList() {
+      const leadId = getLeadId();
+      if (!leadId) return [];
+      const res = await fetch(`${apiBase}/leads/${leadId}/messages?tenant_slug=${encodeURIComponent(getTenant())}`);
+      if (!res.ok) return [];
+      return await res.json();
+    }
+
+    function renderMessages(data) {
+      const log = document.getElementById("log");
+      log.innerHTML = "";
+      data.forEach(m => {
+        const div = document.createElement("div");
+        div.className = `msg ${m.sender_type}`;
+        div.innerHTML = `<div class="meta">${m.sender_type.toUpperCase()}</div>${m.content}`;
+        log.appendChild(div);
+      });
+      log.scrollTop = log.scrollHeight;
+    }
+
+    async function loadMessages() {
+      const data = await fetchMessagesList();
+      renderMessages(data);
+      return data;
+    }
+
+    function pollForAiReply(previousCount) {
+      if (pollTimer) clearInterval(pollTimer);
+      let attempts = 0;
+      const maxAttempts = 16; // 16 * 1.5s = 24 seconds
+      setStatus("Typing...");
+
+      pollTimer = setInterval(async () => {
+        attempts += 1;
+        const data = await fetchMessagesList();
+        renderMessages(data);
+
+        const hasNewAiMessage = data.length > previousCount && data.some(
+          (m, idx) => idx >= previousCount && m.sender_type === "ai"
+        );
+
+        if (hasNewAiMessage) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          setStatus("replied.");
+        } else if (attempts >= maxAttempts) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          setStatus("Still waiting—check your ARQ worker terminal or click Refresh Messages.");
+        }
+      }, 1500);
+    }
+
+    async function sendVisitorMessage() {
+      const input = document.getElementById("msgInput");
+      const text = input.value.trim();
+      if (!text) return;
+
+      const beforeData = await loadMessages();
+      const previousCount = beforeData.length;
+
+      const body = {
+        tenant_slug: getTenant(),
+        external_message_id: "ui-" + Date.now(),
+        prospect_name: document.getElementById("prospectName").value.trim() || "Visitor",
+        message: text
+      };
+      const existingLead = getLeadId();
+      if (existingLead) body.lead_id = existingLead;
+
+      const res = await fetch(`${apiBase}/webhooks/widget`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (data.lead_id) document.getElementById("leadId").value = data.lead_id;
+      input.value = "";
+
+      await loadMessages();
+      pollForAiReply(previousCount);
+    }
+
+    async function sendAgentMessage() {
+      const leadId = getLeadId();
+      const input = document.getElementById("msgInput");
+      const text = input.value.trim();
+      if (!leadId || !text) return;
+
+      await fetch(`${apiBase}/leads/${leadId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tenant_slug: getTenant(),
+          agent_name: document.getElementById("agentName").value.trim() || "Agent",
+          content: text
+        })
+      });
+      input.value = "";
+      setStatus("Agent message sent.");
+      await loadMessages();
+    }
+
+    async function claimLead() {
+      const leadId = getLeadId();
+      if (!leadId) return;
+      const res = await fetch(`${apiBase}/leads/${leadId}/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tenant_slug: getTenant(),
+          agent_name: document.getElementById("agentName").value.trim() || "Agent"
+        })
+      });
+      const data = await res.json();
+      setStatus(data.detail || data.status);
+      await loadMessages();
+    }
+
+    async function releaseLead() {
+      const leadId = getLeadId();
+      if (!leadId) return;
+      const res = await fetch(`${apiBase}/leads/${leadId}/release`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tenant_slug: getTenant(),
+          agent_name: document.getElementById("agentName").value.trim() || "Agent"
+        })
+      });
+      const data = await res.json();
+      setStatus(data.detail || data.status);
+      await loadMessages();
+    }
+  </script>
+</body>
+</html>
